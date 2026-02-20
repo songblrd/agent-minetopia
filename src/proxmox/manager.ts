@@ -1,0 +1,591 @@
+import { pveGet, pvePost, pvePut, pveDelete, waitForTask } from './client'
+import { pctExec, pctStream } from './ssh'
+import { createLogger } from '../logger'
+
+const log = createLogger('proxmox')
+
+// ── Config from env ────────────────────────────────────────────────────────────
+const PVE_NODE      = process.env.PROXMOX_NODE     || 'pve'
+const PVE_STORAGE   = process.env.PROXMOX_STORAGE  || 'HDD-Pool'
+const PVE_BRIDGE    = process.env.PROXMOX_BRIDGE   || 'vmbr0'
+const PVE_TEMPLATE  = process.env.PROXMOX_TEMPLATE
+  || 'local:vztmpl/ubuntu-22.04-standard_22.04-1_amd64.tar.zst'
+
+/** Max total RAM (MB) allocated to a single host LXC before spawning a new one */
+const LXC_MAX_RAM_MB   = parseInt(process.env.LXC_MAX_RAM_MB   || '10240', 10)
+/** Disk size (GB) for a new host LXC */
+const LXC_HOST_DISK_GB = parseInt(process.env.LXC_HOST_DISK_GB || '50',   10)
+/** Extra RAM (MB) per server for JVM + OS overhead */
+const JVM_OVERHEAD_MB  = parseInt(process.env.JVM_OVERHEAD_MB  || '256',  10)
+
+// ── Types ──────────────────────────────────────────────────────────────────────
+
+export interface ProvisionOptions {
+  server_id:   string
+  name:        string
+  ram_mb:      number
+  cpu_limit:   number   // e.g. 1.5 = 1.5 vCPU cores
+  disk_gb:     number
+  port:        number
+  mc_version:  string
+  server_type: 'vanilla' // expand: paper | spigot | forge | fabric
+}
+
+/**
+ * JSON blob stored in the LXC description field for every host LXC.
+ * Lets us rebuild serverIndex after agent restart without a DB.
+ */
+interface HostDesc {
+  minetopia_host: true
+  servers: Record<string, {
+    server_id:  string
+    name:       string
+    ram_mb:     number
+    cpu_limit:  number
+    port:       number
+  }>
+}
+
+// ── Compound ID helpers ────────────────────────────────────────────────────────
+// containerId throughout the system = "<vmid>:<server_id>"
+
+function makeId(vmid: number | string, serverId: string): string {
+  return `${vmid}:${serverId}`
+}
+
+function parseId(compoundId: string): { vmid: number; serverId: string } {
+  const colon = compoundId.indexOf(':')
+  if (colon === -1) throw new Error(`Invalid compoundId: "${compoundId}"`)
+  return {
+    vmid:     parseInt(compoundId.slice(0, colon), 10),
+    serverId: compoundId.slice(colon + 1),
+  }
+}
+
+/** systemd service name for a given server */
+function svcName(serverId: string): string {
+  return `mc-${serverId.slice(0, 20)}`
+}
+
+/** Working directory inside the LXC for a given server */
+function workDir(serverId: string): string {
+  return `/mcserver/${serverId}`
+}
+
+// ── Low-level helpers ─────────────────────────────────────────────────────────
+
+async function getNextVmid(): Promise<number> {
+  return pveGet<number>('/cluster/nextid')
+}
+
+/**
+ * Resolve the Minecraft server.jar download URL from Mojang's version manifest.
+ * Runs on the agent host, then we pass the URL into the LXC as a curl argument.
+ */
+async function getMcJarUrl(version: string): Promise<string> {
+  const manifest: any = await fetch(
+    'https://launchermeta.mojang.com/mc/game/version_manifest.json'
+  ).then(r => r.json())
+
+  const entry = manifest.versions.find((v: any) => v.id === version)
+  if (!entry) throw new Error(`Minecraft version "${version}" not found in Mojang manifest`)
+
+  const meta: any = await fetch(entry.url).then(r => r.json())
+  return meta.downloads.server.url
+}
+
+async function readDesc(vmid: number): Promise<Partial<HostDesc> & Record<string, any>> {
+  try {
+    const config = await pveGet<any>(`/nodes/${PVE_NODE}/lxc/${vmid}/config`)
+    return JSON.parse(config.description || '{}')
+  } catch {
+    return {}
+  }
+}
+
+async function writeDesc(vmid: number, desc: object): Promise<void> {
+  await pvePut(`/nodes/${PVE_NODE}/lxc/${vmid}/config`, {
+    description: JSON.stringify(desc),
+  })
+}
+
+/** Wait for LXC to reach a target status (up to maxWait ms) */
+async function waitForLxcStatus(vmid: number, target: 'running' | 'stopped', maxWait = 60_000) {
+  const deadline = Date.now() + maxWait
+  while (Date.now() < deadline) {
+    const s = await pveGet<any>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/current`)
+    if (s.status === target) return
+    await new Promise(r => setTimeout(r, 1_500))
+  }
+  throw new Error(`LXC ${vmid} did not reach status "${target}" within ${maxWait}ms`)
+}
+
+// ── Host LXC management ────────────────────────────────────────────────────────
+
+/**
+ * Find a host LXC that has enough headroom for `neededRamMb`, or create one.
+ */
+async function findOrCreateHostLxc(neededRamMb: number): Promise<number> {
+  const lxcs = await pveGet<any[]>(`/nodes/${PVE_NODE}/lxc`)
+
+  for (const lxc of lxcs) {
+    const vmid = parseInt(lxc.vmid, 10)
+    const desc = await readDesc(vmid)
+    if (!desc.minetopia_host) continue
+
+    const usedRam = Object.values(desc.servers ?? {}).reduce(
+      (sum: number, s: any) => sum + (s.ram_mb ?? 0) + JVM_OVERHEAD_MB,
+      0,
+    )
+
+    if (usedRam + neededRamMb + JVM_OVERHEAD_MB <= LXC_MAX_RAM_MB) {
+      const status = await pveGet<any>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/current`)
+      if (status.status !== 'running') {
+        const upid = await pvePost<string>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/start`)
+        await waitForTask(PVE_NODE, upid)
+        await waitForLxcStatus(vmid, 'running')
+        await new Promise(r => setTimeout(r, 3_000))
+      }
+      return vmid
+    }
+  }
+
+  return createHostLxc()
+}
+
+/** Create a fresh host LXC and install Java 21. Returns the VMID. */
+async function createHostLxc(): Promise<number> {
+  const vmid = await getNextVmid()
+  const hostDesc: HostDesc = { minetopia_host: true, servers: {} }
+
+  const createUpid = await pvePost<string>(`/nodes/${PVE_NODE}/lxc`, {
+    vmid,
+    hostname:     `mc-host-${vmid}`,
+    ostemplate:   PVE_TEMPLATE,
+    storage:      PVE_STORAGE,
+    rootfs:       `${PVE_STORAGE}:${LXC_HOST_DISK_GB}`,
+    net0:         `name=eth0,bridge=${PVE_BRIDGE},ip=dhcp`,
+    nameserver:   '1.1.1.1',
+    description:  JSON.stringify(hostDesc),
+    onboot:       1,
+    unprivileged: 1,
+    start:        0,
+    features:     'nesting=1',
+  })
+  await waitForTask(PVE_NODE, createUpid)
+
+  const startUpid = await pvePost<string>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/start`)
+  await waitForTask(PVE_NODE, startUpid)
+  await waitForLxcStatus(vmid, 'running')
+  await new Promise(r => setTimeout(r, 4_000))
+
+  await pctExec(vmid, `
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update  -qq
+    apt-get install -y -qq openjdk-21-jre-headless curl
+  `)
+
+  log.info(`Created host LXC ${vmid}`)
+  return vmid
+}
+
+/** Recalculate total cgroup RAM + CPU for a host LXC from its server list. */
+async function updateHostLxcLimits(vmid: number, desc: Partial<HostDesc>): Promise<void> {
+  const servers = Object.values(desc.servers ?? {})
+  if (servers.length === 0) return
+
+  const totalRam = servers.reduce(
+    (sum: number, s: any) => sum + (s.ram_mb ?? 0) + JVM_OVERHEAD_MB,
+    0,
+  )
+  const totalCpu = servers.reduce(
+    (sum: number, s: any) => sum + (s.cpu_limit ?? 1),
+    0,
+  )
+
+  await pvePut(`/nodes/${PVE_NODE}/lxc/${vmid}/config`, {
+    memory:   totalRam,
+    cpulimit: Math.max(1, totalCpu),
+    cores:    Math.max(1, Math.ceil(totalCpu)),
+  })
+}
+
+// ── Core operations ────────────────────────────────────────────────────────────
+
+/**
+ * Provision a Minecraft server inside a (shared) host LXC.
+ * Returns compound containerId: "<vmid>:<server_id>"
+ */
+export async function provisionServer(opts: ProvisionOptions): Promise<string> {
+  const jarUrl = await getMcJarUrl(opts.mc_version)
+  const vmid   = await findOrCreateHostLxc(opts.ram_mb)
+  const svc    = svcName(opts.server_id)
+  const dir    = workDir(opts.server_id)
+
+  await pctExec(vmid, `
+    set -e
+    mkdir -p ${dir}
+    curl -fsSL "${jarUrl}" -o ${dir}/server.jar
+    echo "eula=true" > ${dir}/eula.txt
+    mkfifo ${dir}/stdin 2>/dev/null || true
+
+    # Write server.properties with the assigned port so multiple servers
+    # on the same LXC don't all default to 25565
+    cat > ${dir}/server.properties << 'PROPS_EOF'
+server-port=${opts.port}
+online-mode=true
+PROPS_EOF
+
+    # Launcher script — self-pipe trick: exec 3<>stdin opens the FIFO with both
+    # ends held by this process, so Java's stdin never gets EOF between commands.
+    # (tail -f fifo | java breaks because tail exits when the write end closes)
+    cat > ${dir}/start.sh << 'START_EOF'
+#!/bin/bash
+exec 3<>/mcserver/${opts.server_id}/stdin
+exec java -Xmx${opts.ram_mb}M -Xms512M -jar /mcserver/${opts.server_id}/server.jar nogui <&3
+START_EOF
+    chmod +x ${dir}/start.sh
+
+    cat > /etc/systemd/system/${svc}.service << 'SYSTEMD_EOF'
+[Unit]
+Description=Minecraft Server (${opts.server_id})
+After=network.target
+
+[Service]
+WorkingDirectory=${dir}
+ExecStart=${dir}/start.sh
+KillMode=mixed
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=${svc}
+
+[Install]
+WantedBy=multi-user.target
+SYSTEMD_EOF
+
+    systemctl daemon-reload
+    systemctl enable ${svc}
+  `)
+
+  const desc = await readDesc(vmid) as HostDesc
+  if (!desc.minetopia_host) (desc as any).minetopia_host = true
+  if (!desc.servers) desc.servers = {}
+  desc.servers[opts.server_id] = {
+    server_id:  opts.server_id,
+    name:       opts.name,
+    ram_mb:     opts.ram_mb,
+    cpu_limit:  opts.cpu_limit,
+    port:       opts.port,
+  }
+  await writeDesc(vmid, desc)
+  await updateHostLxcLimits(vmid, desc)
+
+  log.info(`Provisioned server ${opts.server_id} on LXC ${vmid} (port ${opts.port})`)
+  return makeId(vmid, opts.server_id)
+}
+
+/**
+ * Re-apply resource limits to host LXC.
+ * Called once Minecraft logs "Done" — world gen is complete.
+ */
+export async function enforceResourceLimits(compoundId: string): Promise<void> {
+  const { vmid } = parseId(compoundId)
+  const desc = await readDesc(vmid) as HostDesc
+  if (!desc.servers) return
+  await updateHostLxcLimits(vmid, desc)
+}
+
+/** Start the MC service (and the LXC if stopped) */
+export async function startContainer(compoundId: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const s = await pveGet<any>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/current`)
+
+  if (s.status !== 'running') {
+    const upid = await pvePost<string>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/start`)
+    await waitForTask(PVE_NODE, upid)
+    await waitForLxcStatus(vmid, 'running')
+    await new Promise(r => setTimeout(r, 2_000))
+  }
+
+  // Rewrite start.sh every boot so existing servers get the self-pipe fix
+  // without needing to be reprovisioned
+  const dir   = workDir(serverId)
+  const desc  = await readDesc(vmid) as HostDesc
+  const ramMb = desc.servers?.[serverId]?.ram_mb ?? 512
+  await pctExec(vmid, `
+    cat > ${dir}/start.sh << 'START_EOF'
+#!/bin/bash
+exec 3<>${dir}/stdin
+exec java -Xmx${ramMb}M -Xms512M -jar ${dir}/server.jar nogui <&3
+START_EOF
+    chmod +x ${dir}/start.sh
+  `)
+
+  await pctExec(vmid, `systemctl start ${svcName(serverId)}`)
+}
+
+/** Stop the MC service gracefully (LXC stays running) */
+export async function stopContainer(compoundId: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  try {
+    // Ask MC to save + stop cleanly via the stdin FIFO before systemd kills it
+    const cmdB64 = Buffer.from('stop\n').toString('base64')
+    await pctExec(vmid, `echo ${cmdB64} | base64 -d > ${workDir(serverId)}/stdin`)
+    // Give MC up to 10s to exit on its own before systemd sends SIGTERM
+    await new Promise(r => setTimeout(r, 10_000))
+  } catch { /* FIFO may not exist if server never started cleanly */ }
+  try {
+    await pctExec(vmid, `systemctl stop ${svcName(serverId)}`)
+  } catch { /* service may already be down */ }
+}
+
+/** Restart the MC service in-place (LXC stays up) */
+export async function restartContainer(compoundId: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  await pctExec(vmid, `systemctl restart ${svcName(serverId)}`)
+}
+
+/**
+ * Remove a MC server from its host LXC.
+ * If it was the last server on that LXC, destroy the LXC entirely.
+ */
+export async function removeContainer(_serverId: string, compoundId: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const svc = svcName(serverId)
+  const dir = workDir(serverId)
+
+  try {
+    await pctExec(vmid, `
+      systemctl stop --kill-after=10s ${svc} || true
+      systemctl disable ${svc} || true
+      rm -f /etc/systemd/system/${svc}.service
+      systemctl daemon-reload
+      rm -rf ${dir}
+    `)
+  } catch { /* continue even if LXC is unreachable */ }
+
+  const desc = await readDesc(vmid) as HostDesc
+  if (desc.servers) {
+    delete desc.servers[serverId]
+    await writeDesc(vmid, desc)
+  }
+
+  const remaining = Object.keys(desc.servers ?? {}).length
+  if (remaining === 0) {
+    log.info(`Host LXC ${vmid} is empty — destroying it`)
+    try {
+      const stopUpid = await pvePost<string>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/stop`)
+      await waitForTask(PVE_NODE, stopUpid)
+    } catch { /* already stopped or never started */ }
+    // Note: no extra params needed — DELETE on this endpoint destroys the LXC
+    // and its rootfs by default. The bogus '?destroy=1' param was causing
+    // Proxmox to reject the request with "unknown parameter".
+    const delUpid = await pveDelete(`/nodes/${PVE_NODE}/lxc/${vmid}`)
+    if (delUpid) await waitForTask(PVE_NODE, delUpid)
+    log.info(`Host LXC ${vmid} destroyed`)
+  } else {
+    await updateHostLxcLimits(vmid, desc)
+  }
+}
+
+/** MC service status mapped to ServerStatus enum */
+export async function getContainerStatus(
+  compoundId: string
+): Promise<'running' | 'stopped' | 'starting' | 'error'> {
+  const { vmid, serverId } = parseId(compoundId)
+  try {
+    const lxc = await pveGet<any>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/current`)
+    if (lxc.status !== 'running') return 'stopped'
+    const out = await pctExec(vmid, `systemctl is-active ${svcName(serverId)} || true`)
+    const svc = out.trim()
+    if (svc === 'active')       return 'running'
+    if (svc === 'activating')   return 'starting'
+    if (svc === 'failed')       return 'error'
+    return 'stopped'
+  } catch {
+    return 'error'
+  }
+}
+
+/**
+ * Per-process CPU + RAM stats using the Java PID from systemd.
+ * Falls back to zeros on any error.
+ */
+export async function getContainerStats(compoundId: string) {
+  const { vmid, serverId } = parseId(compoundId)
+  const svc = svcName(serverId)
+
+  let cpuPercent = 0
+  let ramUsedMb  = 0
+
+  try {
+    // CPU from Proxmox cgroup stats — accurate live sampling, no ps averaging bias
+    const lxcStatus = await pveGet<any>(`/nodes/${PVE_NODE}/lxc/${vmid}/status/current`)
+    cpuPercent = (lxcStatus.cpu ?? 0) * 100
+
+    // RAM from per-process RSS — tracks only the Java heap, not total LXC overhead
+    const dir    = workDir(serverId)
+    const pidOut = await pctExec(vmid, `pgrep -f "${dir}/server.jar" 2>/dev/null | head -1 || echo 0`)
+    const pid    = parseInt(pidOut.trim(), 10)
+    if (pid > 0) {
+      const rssOut = await pctExec(vmid,
+        `awk '/VmRSS/{print $2}' /proc/${pid}/status 2>/dev/null || echo 0`)
+      ramUsedMb = Math.round(parseInt(rssOut.trim(), 10) / 1024)
+    }
+  } catch { /* return zeros */ }
+
+  const desc       = await readDesc(vmid) as HostDesc
+  const ramLimitMb = desc.servers?.[serverId]?.ram_mb ?? 0
+
+  return {
+    cpu_percent:      Math.round(cpuPercent * 100) / 100,
+    ram_used_mb:      ramUsedMb,
+    ram_limit_mb:     ramLimitMb,
+    network_rx_bytes: 0,
+    network_tx_bytes: 0,
+  }
+}
+
+/**
+ * Read server.properties from inside the LXC and return it as a key→value map.
+ * Comment lines and blank lines are stripped; only actual key=value pairs returned.
+ */
+export async function getServerProperties(compoundId: string): Promise<Record<string, string>> {
+  const { vmid, serverId } = parseId(compoundId)
+  const file = `${workDir(serverId)}/server.properties`
+  const raw  = await pctExec(vmid, `cat ${file} 2>/dev/null || true`)
+  const props: Record<string, string> = {}
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq === -1) continue
+    props[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1)
+  }
+  return props
+}
+
+/**
+ * Merge the provided key→value pairs into server.properties without touching
+ * any keys not listed. We rewrite the whole file from the current on-disk
+ * content to preserve comments and ordering.
+ */
+export async function setServerProperties(
+  compoundId: string,
+  updates: Record<string, string>,
+): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const file = `${workDir(serverId)}/server.properties`
+
+  // Read existing content preserving comments/blank lines
+  const raw    = await pctExec(vmid, `cat ${file} 2>/dev/null || true`)
+  const lines  = raw.split('\n')
+  const seen   = new Set<string>()
+  const result = lines.map(line => {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) return line
+    const eq = trimmed.indexOf('=')
+    if (eq === -1) return line
+    const key = trimmed.slice(0, eq).trim()
+    seen.add(key)
+    if (key in updates) return `${key}=${updates[key]}`
+    return line
+  })
+  // Append any keys that didn't exist yet
+  for (const [key, val] of Object.entries(updates)) {
+    if (!seen.has(key)) result.push(`${key}=${val}`)
+  }
+
+  // Write back via base64 to avoid shell quoting issues
+  const content = result.join('\n')
+  const b64     = Buffer.from(content).toString('base64')
+  await pctExec(vmid, `echo ${b64} | base64 -d > ${file}`)
+}
+
+/** Stream logs for this server's systemd service via journalctl -f */
+export async function streamLogs(
+  compoundId: string,
+  onLine:     (line: string) => void,
+  signal:     AbortSignal,
+  tailLines = 200,
+  onClose?:  () => void,
+): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  pctStream(
+    vmid,
+    `journalctl -u ${svcName(serverId)} --no-pager -o cat -n ${tailLines} -f`,
+    onLine,
+    signal,
+    onClose,
+  )
+}
+
+/**
+ * On agent startup, scan all host LXCs and rebuild serverIndex.
+ * Returns Map<server_id, compoundId>.
+ */
+export async function rebuildServerIndex(): Promise<Map<string, string>> {
+  const index = new Map<string, string>()
+  try {
+    const lxcs = await pveGet<any[]>(`/nodes/${PVE_NODE}/lxc`)
+    for (const lxc of lxcs) {
+      const vmid = parseInt(lxc.vmid, 10)
+      const desc = await readDesc(vmid)
+      if (!desc.minetopia_host || !desc.servers) continue
+      for (const serverId of Object.keys(desc.servers)) {
+        index.set(serverId, makeId(vmid, serverId))
+      }
+    }
+    log.info(`Rebuilt index: ${index.size} server(s)`)
+  } catch (err: any) {
+    log.error('Failed to rebuild server index:', err.message ?? err)
+  }
+  return index
+}
+
+/**
+ * Send a command to a running Minecraft server via its stdin FIFO.
+ * The FIFO is created by provisionServer and kept open by start.sh.
+ */
+export async function sendCommand(compoundId: string, command: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  // Base64-encode the command so any special chars survive the SSH chain
+  const cmdB64 = Buffer.from(command + '\n').toString('base64')
+  // Use > not >> — writing to a FIFO with O_APPEND can block indefinitely.
+  // tail -f in start.sh is the continuous reader so this completes immediately.
+  await pctExec(vmid, `echo ${cmdB64} | base64 -d > ${workDir(serverId)}/stdin`)
+}
+
+/**
+ * Get the IPv4 address of a running LXC from the Proxmox interfaces API.
+ * Retries for up to 20s to allow DHCP to complete.
+ */
+export async function getLxcIp(compoundId: string): Promise<string | null> {
+  const { vmid } = parseId(compoundId)
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      const ifaces = await pveGet<any[]>(`/nodes/${PVE_NODE}/lxc/${vmid}/interfaces`)
+      for (const iface of ifaces ?? []) {
+        if (iface.name === 'lo') continue
+        if (!iface.inet) continue
+        // Strip CIDR (e.g. "192.168.86.123/24" → "192.168.86.123")
+        return (iface.inet as string).split('/')[0]
+      }
+    } catch { /* LXC not ready yet */ }
+    await new Promise(r => setTimeout(r, 2_000))
+  }
+  return null
+}
+
+/** Verify connectivity to Proxmox API on startup. */
+export async function prewarmImage(): Promise<void> {
+  try {
+    const node = await pveGet<any>(`/nodes/${PVE_NODE}/status`)
+    log.info(`Proxmox node "${PVE_NODE}" online — kernel ${node.kversion ?? '?'}`)
+  } catch (err: any) {
+    log.warn(`Could not reach Proxmox API: ${err.message ?? err}`)
+  }
+}
