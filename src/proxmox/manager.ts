@@ -4,7 +4,7 @@ import { createLogger } from '../logger'
 
 const log = createLogger('proxmox')
 
-// ── Config from env ────────────────────────────────────────────────────────────
+//  Config from env 
 const PVE_NODE      = process.env.PROXMOX_NODE     || 'pve'
 const PVE_STORAGE   = process.env.PROXMOX_STORAGE  || 'HDD-Pool'
 const PVE_BRIDGE    = process.env.PROXMOX_BRIDGE   || 'vmbr0'
@@ -18,7 +18,7 @@ const LXC_HOST_DISK_GB = parseInt(process.env.LXC_HOST_DISK_GB || '50',   10)
 /** Extra RAM (MB) per server for JVM + OS overhead */
 const JVM_OVERHEAD_MB  = parseInt(process.env.JVM_OVERHEAD_MB  || '256',  10)
 
-// ── Types ──────────────────────────────────────────────────────────────────────
+//  Types 
 
 export interface ProvisionOptions {
   server_id:   string
@@ -38,15 +38,16 @@ export interface ProvisionOptions {
 interface HostDesc {
   minetopia_host: true
   servers: Record<string, {
-    server_id:  string
-    name:       string
-    ram_mb:     number
-    cpu_limit:  number
-    port:       number
+    server_id:    string
+    name:         string
+    ram_mb:       number
+    cpu_limit:    number
+    port:         number
+    java_version: number   // major JRE version required (17 or 21)
   }>
 }
 
-// ── Compound ID helpers ────────────────────────────────────────────────────────
+//  Compound ID helpers 
 // containerId throughout the system = "<vmid>:<server_id>"
 
 function makeId(vmid: number | string, serverId: string): string {
@@ -72,26 +73,35 @@ function workDir(serverId: string): string {
   return `/mcserver/${serverId}`
 }
 
-// ── Low-level helpers ─────────────────────────────────────────────────────────
+//  Low-level helpers 
 
 async function getNextVmid(): Promise<number> {
   return pveGet<number>('/cluster/nextid')
 }
 
 /**
+/**
  * Resolve the Minecraft server.jar download URL from Mojang's version manifest.
+ * Also returns the required Java major version from the manifest metadata.
  * Runs on the agent host, then we pass the URL into the LXC as a curl argument.
  */
-async function getMcJarUrl(version: string): Promise<string> {
+async function getMcJarInfo(version: string): Promise<{ url: string; javaVersion: number }> {
   const manifest: any = await fetch(
-    'https://launchermeta.mojang.com/mc/game/version_manifest.json'
+    'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
   ).then(r => r.json())
 
   const entry = manifest.versions.find((v: any) => v.id === version)
   if (!entry) throw new Error(`Minecraft version "${version}" not found in Mojang manifest`)
 
   const meta: any = await fetch(entry.url).then(r => r.json())
-  return meta.downloads.server.url
+  const javaVersion: number = meta.javaVersion?.majorVersion ?? 21
+  return { url: meta.downloads.server.url, javaVersion }
+}
+
+/** Return the absolute path of the correct java binary for a given major version. */
+function javaExec(majorVersion: number): string {
+  if (majorVersion >= 21) return '/usr/lib/jvm/java-21-openjdk-amd64/bin/java'
+  return '/usr/lib/jvm/java-17-openjdk-amd64/bin/java'
 }
 
 async function readDesc(vmid: number): Promise<Partial<HostDesc> & Record<string, any>> {
@@ -120,7 +130,7 @@ async function waitForLxcStatus(vmid: number, target: 'running' | 'stopped', max
   throw new Error(`LXC ${vmid} did not reach status "${target}" within ${maxWait}ms`)
 }
 
-// ── Host LXC management ────────────────────────────────────────────────────────
+//  Host LXC management 
 
 /**
  * Find a host LXC that has enough headroom for `neededRamMb`, or create one.
@@ -153,7 +163,7 @@ async function findOrCreateHostLxc(neededRamMb: number): Promise<number> {
   return createHostLxc()
 }
 
-/** Create a fresh host LXC and install Java 21. Returns the VMID. */
+/** Create a fresh host LXC and install Java 17 + 21. Returns the VMID. */
 async function createHostLxc(): Promise<number> {
   const vmid = await getNextVmid()
   const hostDesc: HostDesc = { minetopia_host: true, servers: {} }
@@ -183,7 +193,7 @@ async function createHostLxc(): Promise<number> {
     set -e
     export DEBIAN_FRONTEND=noninteractive
     apt-get update  -qq
-    apt-get install -y -qq openjdk-21-jre-headless curl
+    apt-get install -y -qq openjdk-17-jre-headless openjdk-21-jre-headless curl
   `)
 
   log.info(`Created host LXC ${vmid}`)
@@ -211,22 +221,23 @@ async function updateHostLxcLimits(vmid: number, desc: Partial<HostDesc>): Promi
   })
 }
 
-// ── Core operations ────────────────────────────────────────────────────────────
+//  Core operations 
 
 /**
  * Provision a Minecraft server inside a (shared) host LXC.
  * Returns compound containerId: "<vmid>:<server_id>"
  */
 export async function provisionServer(opts: ProvisionOptions): Promise<string> {
-  const jarUrl = await getMcJarUrl(opts.mc_version)
-  const vmid   = await findOrCreateHostLxc(opts.ram_mb)
-  const svc    = svcName(opts.server_id)
-  const dir    = workDir(opts.server_id)
+  const jarInfo = await getMcJarInfo(opts.mc_version)
+  const vmid    = await findOrCreateHostLxc(opts.ram_mb)
+  const svc     = svcName(opts.server_id)
+  const dir     = workDir(opts.server_id)
+  const java    = javaExec(jarInfo.javaVersion)
 
   await pctExec(vmid, `
     set -e
     mkdir -p ${dir}
-    curl -fsSL "${jarUrl}" -o ${dir}/server.jar
+    curl -fsSL "${jarInfo.url}" -o ${dir}/server.jar
     echo "eula=true" > ${dir}/eula.txt
     mkfifo ${dir}/stdin 2>/dev/null || true
 
@@ -243,7 +254,7 @@ PROPS_EOF
     cat > ${dir}/start.sh << 'START_EOF'
 #!/bin/bash
 exec 3<>/mcserver/${opts.server_id}/stdin
-exec java -Xmx${opts.ram_mb}M -Xms512M -jar /mcserver/${opts.server_id}/server.jar nogui <&3
+exec ${java} -Xmx${opts.ram_mb}M -Xms512M -jar /mcserver/${opts.server_id}/server.jar nogui <&3
 START_EOF
     chmod +x ${dir}/start.sh
 
@@ -274,11 +285,12 @@ SYSTEMD_EOF
   if (!desc.minetopia_host) (desc as any).minetopia_host = true
   if (!desc.servers) desc.servers = {}
   desc.servers[opts.server_id] = {
-    server_id:  opts.server_id,
-    name:       opts.name,
-    ram_mb:     opts.ram_mb,
-    cpu_limit:  opts.cpu_limit,
-    port:       opts.port,
+    server_id:    opts.server_id,
+    name:         opts.name,
+    ram_mb:       opts.ram_mb,
+    cpu_limit:    opts.cpu_limit,
+    port:         opts.port,
+    java_version: jarInfo.javaVersion,
   }
   await writeDesc(vmid, desc)
   await updateHostLxcLimits(vmid, desc)
@@ -311,15 +323,17 @@ export async function startContainer(compoundId: string): Promise<void> {
   }
 
   // Rewrite start.sh every boot so existing servers get the self-pipe fix
-  // without needing to be reprovisioned
+  // without needing to be reprovisioned. Also picks up the correct java binary.
   const dir   = workDir(serverId)
   const desc  = await readDesc(vmid) as HostDesc
-  const ramMb = desc.servers?.[serverId]?.ram_mb ?? 512
+  const ramMb       = desc.servers?.[serverId]?.ram_mb       ?? 512
+  const javaVersion = desc.servers?.[serverId]?.java_version ?? 21
+  const java        = javaExec(javaVersion)
   await pctExec(vmid, `
     cat > ${dir}/start.sh << 'START_EOF'
 #!/bin/bash
 exec 3<>${dir}/stdin
-exec java -Xmx${ramMb}M -Xms512M -jar ${dir}/server.jar nogui <&3
+exec ${java} -Xmx${ramMb}M -Xms512M -jar ${dir}/server.jar nogui <&3
 START_EOF
     chmod +x ${dir}/start.sh
   `)

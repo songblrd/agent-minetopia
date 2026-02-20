@@ -31,15 +31,15 @@ app.use((_req, res, next) => {
   next()
 })
 
-// ── Auth guard for all routes ──────────────────────────────
+//  Auth guard for all routes 
 app.use(authMiddleware)
 
-// ── Routes ─────────────────────────────────────────────────
+//  Routes 
 app.use('/servers', serverRouter)
 
 app.get('/health', (_req, res) => res.json({ status: 'ok' }))
 
-// ── Start ──────────────────────────────────────────────────
+//  Start 
 const PORT = Number(process.env.PORT) || 8080
 const server = http.createServer(app)
 

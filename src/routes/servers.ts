@@ -147,7 +147,7 @@ export function reattachMonitor(serverId: string, containerId: string) {
 // Register the watchUntilReady function as the auto-restart hook so the watchdog
 // can start the log monitor after an unexpected crash recovery.
 
-// ── Create & install ─────────────────────────────────────────
+//  Create & install 
 // Responds 202 immediately — provisioning (apt-get + jar download) runs in background
 // and can take several minutes. Status updates are pushed to the API via postStatus().
 serverRouter.post('/create', async (req, res) => {
@@ -169,7 +169,7 @@ serverRouter.post('/create', async (req, res) => {
   })()
 })
 
-// ── Start ────────────────────────────────────────────────────
+//  Start 
 serverRouter.post('/:id/start', async (req, res) => {
   const containerId = serverIndex.get(req.params.id)
   if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
@@ -183,7 +183,7 @@ serverRouter.post('/:id/start', async (req, res) => {
   }
 })
 
-// ── Stop ─────────────────────────────────────────────────────
+//  Stop 
 serverRouter.post('/:id/stop', async (req, res) => {
   const containerId = serverIndex.get(req.params.id)
   if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
@@ -205,7 +205,7 @@ serverRouter.post('/:id/stop', async (req, res) => {
   }
 })
 
-// ── Restart ──────────────────────────────────────────────────
+//  Restart 
 serverRouter.post('/:id/restart', async (req, res) => {
   const containerId = serverIndex.get(req.params.id)
   if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
@@ -219,7 +219,7 @@ serverRouter.post('/:id/restart', async (req, res) => {
   }
 })
 
-// ── Delete ───────────────────────────────────────────────────
+//  Delete 
 serverRouter.delete('/:id', async (req, res) => {
   const serverId    = req.params.id
   const containerId = serverIndex.get(serverId)
@@ -239,7 +239,7 @@ serverRouter.delete('/:id', async (req, res) => {
   }
 })
 
-// ── Properties ──────────────────────────────────────────────
+//  Properties 
 serverRouter.get('/:id/properties', async (req, res) => {
   const containerId = serverIndex.get(req.params.id)
   if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
@@ -266,7 +266,7 @@ serverRouter.put('/:id/properties', async (req, res) => {
   }
 })
 
-// ── Status ───────────────────────────────────────────────────
+//  Status 
 serverRouter.get('/:id/status', async (req, res) => {
   const containerId = serverIndex.get(req.params.id)
   if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
@@ -279,7 +279,7 @@ serverRouter.get('/:id/status', async (req, res) => {
   }
 })
 
-// ── Metrics ──────────────────────────────────────────────────
+//  Metrics 
 serverRouter.get('/:id/metrics', async (req, res) => {
   const containerId = serverIndex.get(req.params.id)
   if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
@@ -297,7 +297,7 @@ serverRouter.get('/:id/metrics', async (req, res) => {
   }
 })
 
-// ── Console WebSocket ────────────────────────────────────────
+//  Console WebSocket 
 // The panel connects to ws://node-ip:8080/servers/:id/console
 // after authenticating via the token query param
 export function attachConsoleWss(server: any) {
