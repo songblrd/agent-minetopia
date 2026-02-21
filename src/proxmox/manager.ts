@@ -18,8 +18,19 @@ const LXC_HOST_DISK_GB = parseInt(process.env.LXC_HOST_DISK_GB || '100',  10)
 /** Extra RAM (MB) per server for JVM + OS overhead */
 const JVM_OVERHEAD_MB  = parseInt(process.env.JVM_OVERHEAD_MB  || '512',  10)
 
-//  Types 
+// Provision mutex
+// Serialises the find-LXC → reserve-RAM step so concurrent POST /create calls
+// cannot both see the same empty LXC and double-book it.
+let _provisionChain: Promise<void> = Promise.resolve()
+function withProvisionLock<T>(fn: () => Promise<T>): Promise<T> {
+  let release!: () => void
+  const acquired = new Promise<void>(resolve => { release = resolve })
+  const prev = _provisionChain
+  _provisionChain = acquired
+  return prev.then(() => fn()).finally(() => release())
+}
 
+//  Types 
 export type ServerType = 'vanilla' | 'paper' | 'purpur' | 'spigot' | 'fabric' | 'forge'
 
 export interface ProvisionOptions {
@@ -345,11 +356,34 @@ async function updateHostLxcLimits(vmid: number, desc: Partial<HostDesc>): Promi
  * Returns compound containerId: "<vmid>:<server_id>"
  */
 export async function provisionServer(opts: ProvisionOptions): Promise<string> {
-  const dir  = workDir(opts.server_id)
+  const dir = workDir(opts.server_id)
   const { installBash, jarType, javaVersion } = await resolveServerInstall(opts, dir)
-  const vmid = await findOrCreateHostLxc(opts.ram_mb)
   const svc  = svcName(opts.server_id)
   const java = javaExec(javaVersion)
+
+  // ── Atomic: find a host LXC with headroom and immediately reserve the RAM ──
+  // The lock ensures no concurrent provisioning can pick the same LXC before
+  // this server's entry is written back to the description.
+  const vmid = await withProvisionLock(async () => {
+    const id = await findOrCreateHostLxc(opts.ram_mb)
+    const desc = await readDesc(id) as HostDesc
+    if (!desc.minetopia_host) (desc as any).minetopia_host = true
+    if (!desc.servers) desc.servers = {}
+    // Write a lightweight reservation — updated with full details after install
+    desc.servers[opts.server_id] = {
+      server_id:    opts.server_id,
+      name:         opts.name,
+      ram_mb:       opts.ram_mb,
+      cpu_limit:    opts.cpu_limit,
+      port:         opts.port,
+      java_version: javaVersion,
+      server_type:  opts.server_type,
+    }
+    await writeDesc(id, desc)
+    await updateHostLxcLimits(id, desc)
+    return id
+  })
+  // ─────────────────────────────────────────────────────────────────────────
 
   // Build the exec line for start.sh based on jar type.
   // For Forge, start.sh resolves the unix_args.txt path at runtime using bash command
@@ -409,21 +443,6 @@ SYSTEMD_EOF
     systemctl daemon-reload
     systemctl enable ${svc}
   `)
-
-  const desc = await readDesc(vmid) as HostDesc
-  if (!desc.minetopia_host) (desc as any).minetopia_host = true
-  if (!desc.servers) desc.servers = {}
-  desc.servers[opts.server_id] = {
-    server_id:    opts.server_id,
-    name:         opts.name,
-    ram_mb:       opts.ram_mb,
-    cpu_limit:    opts.cpu_limit,
-    port:         opts.port,
-    java_version: javaVersion,
-    server_type:  opts.server_type,
-  }
-  await writeDesc(vmid, desc)
-  await updateHostLxcLimits(vmid, desc)
 
   log.info(`Provisioned ${opts.server_type} server ${opts.server_id} on LXC ${vmid} (port ${opts.port})`)
   return makeId(vmid, opts.server_id)
