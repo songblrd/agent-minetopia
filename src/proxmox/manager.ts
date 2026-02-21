@@ -12,13 +12,15 @@ const PVE_TEMPLATE  = process.env.PROXMOX_TEMPLATE
   || 'local:vztmpl/ubuntu-22.04-standard_22.04-1_amd64.tar.zst'
 
 /** Max total RAM (MB) allocated to a single host LXC before spawning a new one */
-const LXC_MAX_RAM_MB   = parseInt(process.env.LXC_MAX_RAM_MB   || '10240', 10)
+const LXC_MAX_RAM_MB   = parseInt(process.env.LXC_MAX_RAM_MB   || '16384', 10)
 /** Disk size (GB) for a new host LXC */
-const LXC_HOST_DISK_GB = parseInt(process.env.LXC_HOST_DISK_GB || '50',   10)
+const LXC_HOST_DISK_GB = parseInt(process.env.LXC_HOST_DISK_GB || '100',  10)
 /** Extra RAM (MB) per server for JVM + OS overhead */
-const JVM_OVERHEAD_MB  = parseInt(process.env.JVM_OVERHEAD_MB  || '256',  10)
+const JVM_OVERHEAD_MB  = parseInt(process.env.JVM_OVERHEAD_MB  || '512',  10)
 
 //  Types 
+
+export type ServerType = 'vanilla' | 'paper' | 'purpur' | 'spigot' | 'fabric' | 'forge'
 
 export interface ProvisionOptions {
   server_id:   string
@@ -28,7 +30,7 @@ export interface ProvisionOptions {
   disk_gb:     number
   port:        number
   mc_version:  string
-  server_type: 'vanilla' // expand: paper | spigot | forge | fabric
+  server_type: ServerType
 }
 
 /**
@@ -44,6 +46,7 @@ interface HostDesc {
     cpu_limit:    number
     port:         number
     java_version: number   // major JRE version required (17 or 21)
+    server_type:  string   // ServerType stored at provision time
   }>
 }
 
@@ -80,28 +83,142 @@ async function getNextVmid(): Promise<number> {
 }
 
 /**
-/**
- * Resolve the Minecraft server.jar download URL from Mojang's version manifest.
- * Also returns the required Java major version from the manifest metadata.
- * Runs on the agent host, then we pass the URL into the LXC as a curl argument.
+ * Return the absolute path of the correct java binary for a given major version.
  */
-async function getMcJarInfo(version: string): Promise<{ url: string; javaVersion: number }> {
-  const manifest: any = await fetch(
-    'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
-  ).then(r => r.json())
-
-  const entry = manifest.versions.find((v: any) => v.id === version)
-  if (!entry) throw new Error(`Minecraft version "${version}" not found in Mojang manifest`)
-
-  const meta: any = await fetch(entry.url).then(r => r.json())
-  const javaVersion: number = meta.javaVersion?.majorVersion ?? 21
-  return { url: meta.downloads.server.url, javaVersion }
-}
-
-/** Return the absolute path of the correct java binary for a given major version. */
 function javaExec(majorVersion: number): string {
   if (majorVersion >= 21) return '/usr/lib/jvm/java-21-openjdk-amd64/bin/java'
   return '/usr/lib/jvm/java-17-openjdk-amd64/bin/java'
+}
+
+// ─── Per-server-type download helpers ────────────────────────────────────────
+
+/** Fetch latest stable Paper build download URL for a given MC version */
+async function getPaperJarUrl(mcVersion: string): Promise<string> {
+  const r = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${mcVersion}/builds`)
+  if (!r.ok) throw new Error(`PaperMC API: no builds for MC ${mcVersion}`)
+  const { builds } = await r.json() as { builds: { build: number; channel: string }[] }
+  const stable = [...builds].reverse().find(b => b.channel === 'default') ?? builds[builds.length - 1]
+  if (!stable) throw new Error(`PaperMC: no builds for ${mcVersion}`)
+  return `https://api.papermc.io/v2/projects/paper/versions/${mcVersion}/builds/${stable.build}/downloads/paper-${mcVersion}-${stable.build}.jar`
+}
+
+/** Purpur jar URL — always the latest build for the given MC version */
+function getPurpurUrl(mcVersion: string): string {
+  return `https://api.purpurmc.org/v2/purpur/${mcVersion}/latest/download`
+}
+
+/** Fetch latest stable Fabric installer version string */
+async function getFabricInstallerVersion(): Promise<string> {
+  const r = await fetch('https://meta.fabricmc.net/v2/versions/installer')
+  if (!r.ok) throw new Error('Could not fetch Fabric installer versions')
+  const versions = await r.json() as { version: string; stable: boolean }[]
+  return (versions.find(v => v.stable) ?? versions[0]).version
+}
+
+/** Fetch the recommended (or latest) Forge installer URL for a given MC version */
+async function getForgeInstallerUrl(mcVersion: string): Promise<string> {
+  const r = await fetch('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json')
+  if (!r.ok) throw new Error('Could not fetch Forge promotions')
+  const { promos } = await r.json() as { promos: Record<string, string> }
+  const forgeVer = promos[`${mcVersion}-recommended`] ?? promos[`${mcVersion}-latest`]
+  if (!forgeVer) throw new Error(`No Forge release for Minecraft ${mcVersion}`)
+  return `https://maven.minecraftforge.net/net/minecraftforge/forge/${mcVersion}-${forgeVer}/forge-${mcVersion}-${forgeVer}-installer.jar`
+}
+
+type JarType = 'server.jar' | 'server-launch.jar' | 'forge'
+
+interface ServerInstallInfo {
+  /** Bash commands to run inside the LXC to download/build the server */
+  installBash: string
+  /** Which launch mode start.sh should use */
+  jarType: JarType
+  /** Java major version required */
+  javaVersion: number
+}
+
+/**
+ * Resolves the download/build steps and required Java version for every
+ * supported server type. Fetches from upstream APIs as needed.
+ */
+async function resolveServerInstall(
+  opts: ProvisionOptions,
+  dir: string,
+): Promise<ServerInstallInfo> {
+  // Always derive Java version from Mojang's manifest (canonical per MC version)
+  const manifest = await fetch(
+    'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json',
+  ).then(r => r.json()) as any
+  const entry = manifest.versions.find((v: any) => v.id === opts.mc_version)
+  if (!entry) throw new Error(`Minecraft version "${opts.mc_version}" not found in Mojang manifest`)
+  const meta = await fetch(entry.url).then(r => r.json()) as any
+  const javaVersion: number = meta.javaVersion?.majorVersion ?? 21
+
+  switch (opts.server_type) {
+    case 'vanilla':
+      return {
+        installBash: `curl -fsSL "${meta.downloads.server.url}" -o ${dir}/server.jar`,
+        jarType: 'server.jar',
+        javaVersion,
+      }
+    case 'paper': {
+      const url = await getPaperJarUrl(opts.mc_version)
+      return {
+        installBash: `curl -fsSL "${url}" -o ${dir}/server.jar`,
+        jarType: 'server.jar',
+        javaVersion,
+      }
+    }
+    case 'purpur':
+      return {
+        installBash: `curl -fsSL "${getPurpurUrl(opts.mc_version)}" -o ${dir}/server.jar`,
+        jarType: 'server.jar',
+        javaVersion,
+      }
+    case 'spigot':
+      return {
+        // BuildTools compiles from source — takes a few minutes but is fully automated
+        installBash: [
+          `mkdir -p /tmp/buildtools-${opts.server_id}`,
+          `cd /tmp/buildtools-${opts.server_id}`,
+          `curl -fsSL "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar" -o BuildTools.jar`,
+          `java -jar BuildTools.jar --rev ${opts.mc_version} --compile craftbukkit`,
+          `cp spigot-*.jar ${dir}/server.jar 2>/dev/null || cp craftbukkit-*.jar ${dir}/server.jar`,
+          `rm -rf /tmp/buildtools-${opts.server_id}`,
+          `cd ${dir}`,
+        ].join('\n'),
+        jarType: 'server.jar',
+        javaVersion,
+      }
+    case 'fabric': {
+      const installerVer = await getFabricInstallerVersion()
+      const installerUrl = `https://maven.fabricmc.net/net/fabricmc/fabric-installer/${installerVer}/fabric-installer-${installerVer}.jar`
+      return {
+        installBash: [
+          `curl -fsSL "${installerUrl}" -o ${dir}/fabric-installer.jar`,
+          `cd ${dir}`,
+          `java -jar ${dir}/fabric-installer.jar server -mcversion ${opts.mc_version} -downloadMinecraft`,
+        ].join('\n'),
+        jarType: 'server-launch.jar',
+        javaVersion,
+      }
+    }
+    case 'forge': {
+      const installerUrl = await getForgeInstallerUrl(opts.mc_version)
+      return {
+        installBash: [
+          `curl -fsSL "${installerUrl}" -o ${dir}/forge-installer.jar`,
+          `cd ${dir}`,
+          `java -jar ${dir}/forge-installer.jar --installServer`,
+          // Forge reads JVM args from user_jvm_args.txt
+          `printf '%s\\n' '-Xmx${opts.ram_mb}M' '-Xms512M' > ${dir}/user_jvm_args.txt`,
+        ].join('\n'),
+        jarType: 'forge',
+        javaVersion,
+      }
+    }
+    default:
+      throw new Error(`Unknown server type: ${opts.server_type}`)
+  }
 }
 
 async function readDesc(vmid: number): Promise<Partial<HostDesc> & Record<string, any>> {
@@ -193,7 +310,7 @@ async function createHostLxc(): Promise<number> {
     set -e
     export DEBIAN_FRONTEND=noninteractive
     apt-get update  -qq
-    apt-get install -y -qq openjdk-17-jre-headless openjdk-21-jre-headless curl
+    apt-get install -y -qq openjdk-17-jre-headless openjdk-21-jre-headless curl git
   `)
 
   log.info(`Created host LXC ${vmid}`)
@@ -228,33 +345,45 @@ async function updateHostLxcLimits(vmid: number, desc: Partial<HostDesc>): Promi
  * Returns compound containerId: "<vmid>:<server_id>"
  */
 export async function provisionServer(opts: ProvisionOptions): Promise<string> {
-  const jarInfo = await getMcJarInfo(opts.mc_version)
-  const vmid    = await findOrCreateHostLxc(opts.ram_mb)
-  const svc     = svcName(opts.server_id)
-  const dir     = workDir(opts.server_id)
-  const java    = javaExec(jarInfo.javaVersion)
+  const dir  = workDir(opts.server_id)
+  const { installBash, jarType, javaVersion } = await resolveServerInstall(opts, dir)
+  const vmid = await findOrCreateHostLxc(opts.ram_mb)
+  const svc  = svcName(opts.server_id)
+  const java = javaExec(javaVersion)
+
+  // Build the exec line for start.sh based on jar type.
+  // For Forge, start.sh resolves the unix_args.txt path at runtime using bash command
+  // substitution — the quoted heredoc preserves the $(...) and ${...} literally.
+  let execLine: string
+  if (jarType === 'server-launch.jar') {
+    execLine = `exec ${java} -Xmx${opts.ram_mb}M -Xms512M -jar ${dir}/server-launch.jar nogui <&3`
+  } else if (jarType === 'forge') {
+    execLine = [
+      `UNIX_ARGS=$(ls ${dir}/libraries/net/minecraftforge/forge/*/unix_args.txt 2>/dev/null | head -1)`,
+      `exec ${java} -Xmx${opts.ram_mb}M -Xms512M @\${UNIX_ARGS} nogui <&3`,
+    ].join('\n')
+  } else {
+    execLine = `exec ${java} -Xmx${opts.ram_mb}M -Xms512M -jar ${dir}/server.jar nogui <&3`
+  }
 
   await pctExec(vmid, `
     set -e
     mkdir -p ${dir}
-    curl -fsSL "${jarInfo.url}" -o ${dir}/server.jar
+    ${installBash}
     echo "eula=true" > ${dir}/eula.txt
     mkfifo ${dir}/stdin 2>/dev/null || true
 
-    # Write server.properties with the assigned port so multiple servers
-    # on the same LXC don't all default to 25565
+    # server.properties — set port so multiple servers on one LXC don't clash
     cat > ${dir}/server.properties << 'PROPS_EOF'
 server-port=${opts.port}
 online-mode=true
 PROPS_EOF
 
-    # Launcher script — self-pipe trick: exec 3<>stdin opens the FIFO with both
-    # ends held by this process, so Java's stdin never gets EOF between commands.
-    # (tail -f fifo | java breaks because tail exits when the write end closes)
+    # start.sh — self-pipe trick keeps the FIFO open for in-game command input
     cat > ${dir}/start.sh << 'START_EOF'
 #!/bin/bash
-exec 3<>/mcserver/${opts.server_id}/stdin
-exec ${java} -Xmx${opts.ram_mb}M -Xms512M -jar /mcserver/${opts.server_id}/server.jar nogui <&3
+exec 3<>${dir}/stdin
+${execLine}
 START_EOF
     chmod +x ${dir}/start.sh
 
@@ -290,12 +419,13 @@ SYSTEMD_EOF
     ram_mb:       opts.ram_mb,
     cpu_limit:    opts.cpu_limit,
     port:         opts.port,
-    java_version: jarInfo.javaVersion,
+    java_version: javaVersion,
+    server_type:  opts.server_type,
   }
   await writeDesc(vmid, desc)
   await updateHostLxcLimits(vmid, desc)
 
-  log.info(`Provisioned server ${opts.server_id} on LXC ${vmid} (port ${opts.port})`)
+  log.info(`Provisioned ${opts.server_type} server ${opts.server_id} on LXC ${vmid} (port ${opts.port})`)
   return makeId(vmid, opts.server_id)
 }
 
@@ -322,21 +452,47 @@ export async function startContainer(compoundId: string): Promise<void> {
     await new Promise(r => setTimeout(r, 2_000))
   }
 
-  // Rewrite start.sh every boot so existing servers get the self-pipe fix
-  // without needing to be reprovisioned. Also picks up the correct java binary.
-  const dir   = workDir(serverId)
-  const desc  = await readDesc(vmid) as HostDesc
-  const ramMb       = desc.servers?.[serverId]?.ram_mb       ?? 512
-  const javaVersion = desc.servers?.[serverId]?.java_version ?? 21
-  const java        = javaExec(javaVersion)
-  await pctExec(vmid, `
-    cat > ${dir}/start.sh << 'START_EOF'
+  // Rewrite start.sh on every boot — picks up correct java binary, memory,
+  // and handles each server type (vanilla/paper/purpur/spigot vs fabric vs forge).
+  const dir        = workDir(serverId)
+  const desc       = await readDesc(vmid) as HostDesc
+  const ramMb      = desc.servers?.[serverId]?.ram_mb       ?? 512
+  const javaVer    = desc.servers?.[serverId]?.java_version ?? 21
+  const serverType = desc.servers?.[serverId]?.server_type  ?? 'vanilla'
+  const java       = javaExec(javaVer)
+
+  if (serverType === 'forge') {
+    // Forge resolves unix_args.txt path at runtime via $(...)
+    await pctExec(vmid, `
+      printf '%s\n' '-Xmx${ramMb}M' '-Xms512M' > ${dir}/user_jvm_args.txt
+      cat > ${dir}/start.sh << 'START_EOF'
+#!/bin/bash
+exec 3<>${dir}/stdin
+UNIX_ARGS=$(ls ${dir}/libraries/net/minecraftforge/forge/*/unix_args.txt 2>/dev/null | head -1)
+exec ${java} -Xmx${ramMb}M -Xms512M @\${UNIX_ARGS} nogui <&3
+START_EOF
+      chmod +x ${dir}/start.sh
+    `)
+  } else if (serverType === 'fabric') {
+    await pctExec(vmid, `
+      cat > ${dir}/start.sh << 'START_EOF'
+#!/bin/bash
+exec 3<>${dir}/stdin
+exec ${java} -Xmx${ramMb}M -Xms512M -jar ${dir}/server-launch.jar nogui <&3
+START_EOF
+      chmod +x ${dir}/start.sh
+    `)
+  } else {
+    // vanilla / paper / purpur / spigot — all use server.jar
+    await pctExec(vmid, `
+      cat > ${dir}/start.sh << 'START_EOF'
 #!/bin/bash
 exec 3<>${dir}/stdin
 exec ${java} -Xmx${ramMb}M -Xms512M -jar ${dir}/server.jar nogui <&3
 START_EOF
-    chmod +x ${dir}/start.sh
-  `)
+      chmod +x ${dir}/start.sh
+    `)
+  }
 
   await pctExec(vmid, `systemctl start ${svcName(serverId)}`)
 }
@@ -442,7 +598,8 @@ export async function getContainerStats(compoundId: string) {
 
     // RAM from per-process RSS — tracks only the Java heap, not total LXC overhead
     const dir    = workDir(serverId)
-    const pidOut = await pctExec(vmid, `pgrep -f "${dir}/server.jar" 2>/dev/null | head -1 || echo 0`)
+    // Match any java process in this server's working directory (works for all server types)
+    const pidOut = await pctExec(vmid, `pgrep -f "${dir}" 2>/dev/null | head -1 || echo 0`)
     const pid    = parseInt(pidOut.trim(), 10)
     if (pid > 0) {
       const rssOut = await pctExec(vmid,
