@@ -24,6 +24,7 @@ import {
   deleteEntry,
   renameEntry,
   uploadFile,
+  resizeServer,
 } from '../proxmox/manager'
 import { watchdogSetExpectedState } from '../watchdog'
 import { serverIndex } from '../serverIndex'
@@ -221,6 +222,20 @@ serverRouter.post('/:id/restart', async (req, res) => {
     watchdogSetExpectedState(req.params.id, 'starting')
     await restartContainer(containerId)
     watchUntilReady(req.params.id, containerId)
+    res.json({ ok: true })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+//  Resize — update cgroup RAM/CPU limits (new JVM heap applies on next restart) 
+serverRouter.post('/:id/resize', async (req, res) => {
+  const containerId = serverIndex.get(req.params.id)
+  if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+  const { ram_mb, cpu_limit, disk_gb, plan_name } = req.body as { ram_mb: number; cpu_limit: number; disk_gb?: number; plan_name?: string }
+  if (!ram_mb || !cpu_limit) return res.status(400).json({ error: 'ram_mb and cpu_limit are required' })
+  try {
+    await resizeServer(containerId, ram_mb, cpu_limit, disk_gb, plan_name)
     res.json({ ok: true })
   } catch (err: any) {
     res.status(500).json({ error: err.message })

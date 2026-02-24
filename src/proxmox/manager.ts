@@ -56,9 +56,11 @@ interface HostDesc {
     name:         string
     ram_mb:       number
     cpu_limit:    number
+    disk_gb:      number
     port:         number
     java_version: number   // major JRE version required (17 or 21)
     server_type:  string   // ServerType stored at provision time
+    plan_name?:   string   // human-readable plan label (e.g. "Starter", "Pro")
   }>
 }
 
@@ -376,6 +378,7 @@ export async function provisionServer(opts: ProvisionOptions): Promise<string> {
       name:         opts.name,
       ram_mb:       opts.ram_mb,
       cpu_limit:    opts.cpu_limit,
+      disk_gb:      opts.disk_gb,
       port:         opts.port,
       java_version: javaVersion,
       server_type:  opts.server_type,
@@ -457,6 +460,33 @@ export async function enforceResourceLimits(compoundId: string): Promise<void> {
   const { vmid } = parseId(compoundId)
   const desc = await readDesc(vmid) as HostDesc
   if (!desc.servers) return
+  await updateHostLxcLimits(vmid, desc)
+}
+
+/**
+ * Update a server's RAM and CPU allocation in both the host LXC desc
+ * and the live LXC cgroup config.  Takes effect on the running container
+ * immediately (cgroups); the new JVM heap (-Xmx) is picked up on next restart.
+ */
+export async function resizeServer(
+  compoundId: string,
+  ram_mb: number,
+  cpu_limit: number,
+  disk_gb?: number,
+  plan_name?: string,
+): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const desc = await readDesc(vmid) as HostDesc
+  if (!desc.servers?.[serverId]) throw new Error(`Server ${serverId} not found in host LXC ${vmid}`)
+
+  // Update in-desc record (Proxmox notes) with new resource allocation + plan label
+  desc.servers[serverId].ram_mb    = ram_mb
+  desc.servers[serverId].cpu_limit = cpu_limit
+  if (disk_gb   !== undefined) desc.servers[serverId].disk_gb   = disk_gb
+  if (plan_name !== undefined) desc.servers[serverId].plan_name = plan_name
+  await writeDesc(vmid, desc)
+
+  // Recompute and apply LXC cgroup limits summed across all servers on this host
   await updateHostLxcLimits(vmid, desc)
 }
 
