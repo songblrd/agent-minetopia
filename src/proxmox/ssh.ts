@@ -115,3 +115,27 @@ export function pctStream(
   conn.on('error', cleanup)
   conn.connect(sshConfig())
 }
+
+/**
+ * Write a Buffer as a file on the Proxmox host via SFTP.
+ * Used to stage uploads before pushing them into an LXC with `pct push`.
+ */
+export function sftpWrite(remotePath: string, data: Buffer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const conn = new Client()
+
+    conn.on('ready', () => {
+      conn.sftp((err, sftp) => {
+        if (err) { conn.end(); return reject(err) }
+
+        const stream = sftp.createWriteStream(remotePath, { mode: 0o600 })
+        stream.on('error', (e: Error) => { conn.end(); reject(e) })
+        stream.on('close', () => { conn.end(); resolve() })
+        stream.end(data)
+      })
+    })
+
+    conn.on('error', reject)
+    conn.connect(sshConfig())
+  })
+}

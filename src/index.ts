@@ -24,8 +24,10 @@ app.use((req, res, next) => {
 })
 
 // Abort requests that take longer than 30s (e.g. hung Docker call)
+// Upload routes get a much longer timeout to handle large mod JARs.
 app.use((_req, res, next) => {
-  res.setTimeout(30_000, () => {
+  const limit = _req.path.endsWith('/files/upload') ? 600_000 : 30_000
+  res.setTimeout(limit, () => {
     if (!res.headersSent) res.status(503).json({ error: 'Request timed out' })
   })
   next()

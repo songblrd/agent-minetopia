@@ -1,6 +1,7 @@
 import { pveGet, pvePost, pvePut, pveDelete, waitForTask } from './client'
-import { pctExec, pctStream } from './ssh'
+import { pctExec, pctStream, sftpWrite, sshExec } from './ssh'
 import { createLogger } from '../logger'
+import { randomUUID } from 'crypto'
 
 const log = createLogger('proxmox')
 
@@ -101,7 +102,7 @@ function javaExec(majorVersion: number): string {
   return '/usr/lib/jvm/java-17-openjdk-amd64/bin/java'
 }
 
-// ─── Per-server-type download helpers ────────────────────────────────────────
+//  Per-server-type download helpers 
 
 /** Fetch latest stable Paper build download URL for a given MC version */
 async function getPaperJarUrl(mcVersion: string): Promise<string> {
@@ -361,7 +362,7 @@ export async function provisionServer(opts: ProvisionOptions): Promise<string> {
   const svc  = svcName(opts.server_id)
   const java = javaExec(javaVersion)
 
-  // ── Atomic: find a host LXC with headroom and immediately reserve the RAM ──
+  //  Atomic: find a host LXC with headroom and immediately reserve the RAM 
   // The lock ensures no concurrent provisioning can pick the same LXC before
   // this server's entry is written back to the description.
   const vmid = await withProvisionLock(async () => {
@@ -383,7 +384,7 @@ export async function provisionServer(opts: ProvisionOptions): Promise<string> {
     await updateHostLxcLimits(id, desc)
     return id
   })
-  // ─────────────────────────────────────────────────────────────────────────
+  // 
 
   // Build the exec line for start.sh based on jar type.
   // For Forge, start.sh resolves the unix_args.txt path at runtime using bash command
@@ -777,5 +778,134 @@ export async function prewarmImage(): Promise<void> {
     log.info(`Proxmox node "${PVE_NODE}" online — kernel ${node.kversion ?? '?'}`)
   } catch (err: any) {
     log.warn(`Could not reach Proxmox API: ${err.message ?? err}`)
+  }
+}
+
+//  File Manager 
+
+export interface FileEntry {
+  name:  string
+  dir:   boolean
+  size:  number
+  mtime: number
+}
+
+/**
+ * Resolve a user-supplied relative path safely within a server's work directory.
+ * Strips `..` traversal and only allows filesystem-safe characters in each segment.
+ */
+function safePath(serverId: string, relPath: string): string {
+  const base = workDir(serverId)
+  const clean = (relPath || '/')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(s => s && s !== '.')
+    .map(seg => seg.replace(/[^a-zA-Z0-9._\-+ ()[\]]/g, ''))
+    .filter(Boolean)
+    .reduce((acc: string[], seg) => {
+      if (seg !== '..') acc.push(seg)
+      return acc
+    }, [])
+    .join('/')
+  return clean ? `${base}/${clean}` : base
+}
+
+/** List a directory inside the server container. Dirs come first, then files, both sorted. */
+export async function listFiles(compoundId: string, relPath: string): Promise<FileEntry[]> {
+  const { vmid, serverId } = parseId(compoundId)
+  const dir = safePath(serverId, relPath)
+  // Python3 is available on Ubuntu 22.04. The Python code uses only single-quoted
+  // strings so it embeds safely inside the bash double-quoted -c argument.
+  const out = await pctExec(vmid, `python3 -c "import os,json,sys
+p=sys.argv[1]
+r=[]
+try:
+  for n in os.listdir(p):
+    f=p+'/'+n
+    try:
+      s=os.stat(f,follow_symlinks=False)
+      r.append({'name':n,'dir':os.path.isdir(f),'size':s.st_size,'mtime':int(s.st_mtime)})
+    except:pass
+except:pass
+print(json.dumps(sorted(r,key=lambda x:(0 if x['dir'] else 1,x['name'].lower()))))" "${dir}" 2>/dev/null || echo '[]'
+  `)
+  try { return JSON.parse(out.trim()) } catch { return [] }
+}
+
+/** Read a text file; throws FILE_TOO_LARGE (>512 KB) or FILE_NOT_FOUND. */
+export async function readFile(compoundId: string, relPath: string): Promise<string> {
+  const { vmid, serverId } = parseId(compoundId)
+  const file = safePath(serverId, relPath)
+  const out = await pctExec(vmid, `
+    if [ ! -f "${file}" ]; then echo '__NOT_FOUND__'; exit 0; fi
+    size=$(stat -c %s "${file}" 2>/dev/null || echo 0)
+    if [ "$size" -gt 524288 ]; then echo '__TOO_LARGE__'; exit 0; fi
+    base64 -w 0 "${file}"
+  `)
+  const t = out.trim()
+  if (t === '__NOT_FOUND__') throw new Error('FILE_NOT_FOUND')
+  if (t === '__TOO_LARGE__') throw new Error('FILE_TOO_LARGE')
+  return Buffer.from(t, 'base64').toString('utf8')
+}
+
+/** Write UTF-8 text content to a file, creating parent directories as needed. */
+export async function writeFile(compoundId: string, relPath: string, content: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const file = safePath(serverId, relPath)
+  const b64  = Buffer.from(content, 'utf8').toString('base64')
+  await pctExec(vmid, `
+    mkdir -p "$(dirname "${file}")"
+    printf '%s' '${b64}' | base64 -d -w 0 > "${file}"
+  `)
+}
+
+/** Create a directory (and any missing parents) inside the container. */
+export async function createDir(compoundId: string, relPath: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const dir = safePath(serverId, relPath)
+  await pctExec(vmid, `mkdir -p "${dir}"`)
+}
+
+/** Delete a file or directory. Refuses to delete the server root itself. */
+export async function deleteEntry(compoundId: string, relPath: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const target = safePath(serverId, relPath)
+  const root   = workDir(serverId)
+  if (target === root) throw new Error('Cannot delete the server root directory')
+  await pctExec(vmid, `rm -rf "${target}"`)
+}
+
+/** Rename/move a file or directory within the server's work directory. */
+export async function renameEntry(compoundId: string, fromRel: string, toRel: string): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const from = safePath(serverId, fromRel)
+  const to   = safePath(serverId, toRel)
+  const root = workDir(serverId)
+  if (from === root || to === root) throw new Error('Cannot move the server root directory')
+  await pctExec(vmid, `mv "${from}" "${to}"`)
+}
+
+/**
+ * Upload a file into the server's work directory.
+ * Writes the buffer to a temp file on the Proxmox host via SFTP,
+ * then uses `pct push` to move it into the LXC and cleans up.
+ */
+export async function uploadFile(
+  compoundId: string,
+  relPath:    string,
+  data:       Buffer,
+): Promise<void> {
+  const { vmid, serverId } = parseId(compoundId)
+  const dest = safePath(serverId, relPath)
+  const tmp  = `/tmp/minetopia-upload-${randomUUID()}`
+  try {
+    await sftpWrite(tmp, data)
+    // Ensure parent dir exists inside the LXC
+    await pctExec(vmid, `mkdir -p "$(dirname "${dest}")"`)
+    // pct push copies from Proxmox host filesystem into the LXC
+    await sshExec(`pct push ${vmid} "${tmp}" "${dest}"`)
+  } finally {
+    // Always clean up the temp file, even on error
+    try { await sshExec(`rm -f "${tmp}"`) } catch { /* best-effort */ }
   }
 }

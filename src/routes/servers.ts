@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import express from 'express'
 import { WebSocketServer, WebSocket } from 'ws'
 import { createLogger } from '../logger'
 
@@ -16,6 +17,13 @@ import {
   sendCommand,
   getServerProperties,
   setServerProperties,
+  listFiles,
+  readFile,
+  writeFile,
+  createDir,
+  deleteEntry,
+  renameEntry,
+  uploadFile,
 } from '../proxmox/manager'
 import { watchdogSetExpectedState } from '../watchdog'
 import { serverIndex } from '../serverIndex'
@@ -265,6 +273,109 @@ serverRouter.put('/:id/properties', async (req, res) => {
     res.status(500).json({ error: err.message })
   }
 })
+
+//  File Manager 
+serverRouter.get('/:id/files', async (req, res) => {
+  const containerId = serverIndex.get(req.params.id)
+  if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+  const relPath = ((req.query as any).path as string) || '/'
+  try {
+    const entries = await listFiles(containerId, relPath)
+    res.json(entries)
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+serverRouter.get('/:id/files/content', async (req, res) => {
+  const containerId = serverIndex.get(req.params.id)
+  if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+  const relPath = ((req.query as any).path as string) || ''
+  if (!relPath) return res.status(400).json({ error: 'path is required' })
+  try {
+    const content = await readFile(containerId, relPath)
+    res.json({ content })
+  } catch (err: any) {
+    if (err.message === 'FILE_TOO_LARGE') return res.status(413).json({ error: 'File is too large to edit in browser (max 512 KB)' })
+    if (err.message === 'FILE_NOT_FOUND') return res.status(404).json({ error: 'File not found' })
+    res.status(500).json({ error: err.message })
+  }
+})
+
+serverRouter.put('/:id/files/content', async (req, res) => {
+  const containerId = serverIndex.get(req.params.id)
+  if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+  const { path: relPath, content } = req.body as { path: string; content: string }
+  if (!relPath || content === undefined) return res.status(400).json({ error: 'path and content are required' })
+  try {
+    await writeFile(containerId, relPath, content)
+    res.json({ ok: true })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+serverRouter.post('/:id/files/mkdir', async (req, res) => {
+  const containerId = serverIndex.get(req.params.id)
+  if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+  const { path: relPath } = req.body as { path: string }
+  if (!relPath) return res.status(400).json({ error: 'path is required' })
+  try {
+    await createDir(containerId, relPath)
+    res.json({ ok: true })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+serverRouter.delete('/:id/files', async (req, res) => {
+  const containerId = serverIndex.get(req.params.id)
+  if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+  const relPath = ((req.query as any).path as string) || ''
+  if (!relPath) return res.status(400).json({ error: 'path is required' })
+  try {
+    await deleteEntry(containerId, relPath)
+    res.json({ ok: true })
+  } catch (err: any) {
+    if (err.message.includes('Cannot delete')) return res.status(403).json({ error: err.message })
+    res.status(500).json({ error: err.message })
+  }
+})
+
+serverRouter.post('/:id/files/rename', async (req, res) => {
+  const containerId = serverIndex.get(req.params.id)
+  if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+  const { from, to } = req.body as { from: string; to: string }
+  if (!from || !to) return res.status(400).json({ error: 'from and to are required' })
+  try {
+    await renameEntry(containerId, from, to)
+    res.json({ ok: true })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// File upload — receives raw bytes as application/octet-stream
+// ?path=relative/path/inside/server sets the destination
+serverRouter.post(
+  '/:id/files/upload',
+  express.raw({ type: 'application/octet-stream', limit: '150mb' }),
+  async (req, res) => {
+    const containerId = serverIndex.get(req.params.id)
+    if (!containerId) return res.status(404).json({ error: 'Server not found on this node' })
+    const relPath = ((req.query as any).path as string) || ''
+    if (!relPath) return res.status(400).json({ error: 'path query param is required' })
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Empty or non-binary body' })
+    }
+    try {
+      await uploadFile(containerId, relPath, req.body as Buffer)
+      res.json({ ok: true })
+    } catch (err: any) {
+      res.status(500).json({ error: err.message })
+    }
+  },
+)
 
 //  Status 
 serverRouter.get('/:id/status', async (req, res) => {
