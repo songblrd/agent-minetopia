@@ -31,6 +31,9 @@ function withProvisionLock<T>(fn: () => Promise<T>): Promise<T> {
   return prev.then(() => fn()).finally(() => release())
 }
 
+// Tracks LXC's currently midprovisioning
+const _provisioningLxcs = new Set<number>()
+
 //  Types 
 export type ServerType = 'vanilla' | 'paper' | 'purpur' | 'spigot' | 'fabric' | 'forge'
 
@@ -239,7 +242,7 @@ async function readDesc(vmid: number): Promise<Partial<HostDesc> & Record<string
   try {
     const config = await pveGet<any>(`/nodes/${PVE_NODE}/lxc/${vmid}/config`)
     return JSON.parse(config.description || '{}')
-  } catch {
+  } catch (err) {
     return {}
   }
 }
@@ -271,6 +274,7 @@ async function findOrCreateHostLxc(neededRamMb: number): Promise<number> {
 
   for (const lxc of lxcs) {
     const vmid = parseInt(lxc.vmid, 10)
+    if (_provisioningLxcs.has(vmid)) continue // skip LXC's currently mid-provisioning
     const desc = await readDesc(vmid)
     if (!desc.minetopia_host) continue
 
@@ -290,6 +294,10 @@ async function findOrCreateHostLxc(neededRamMb: number): Promise<number> {
       return vmid
     }
   }
+
+  
+
+  
 
   return createHostLxc()
 }
@@ -389,6 +397,9 @@ export async function provisionServer(opts: ProvisionOptions): Promise<string> {
   })
   // 
 
+  //Mark this LXC as currently provisioning
+  _provisioningLxcs.add(vmid)
+  try {
   // Build the exec line for start.sh based on jar type.
   // For Forge, start.sh resolves the unix_args.txt path at runtime using bash command
   // substitution — the quoted heredoc preserves the $(...) and ${...} literally.
@@ -450,7 +461,10 @@ SYSTEMD_EOF
 
   log.info(`Provisioned ${opts.server_type} server ${opts.server_id} on LXC ${vmid} (port ${opts.port})`)
   return makeId(vmid, opts.server_id)
-}
+  } finally {
+  // Unmark this LXC as provisioning (even if install failed) so it can be reused
+  _provisioningLxcs.delete(vmid)
+}}
 
 /**
  * Re-apply resource limits to host LXC.
